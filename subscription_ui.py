@@ -16,6 +16,7 @@ from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandH
                           MessageHandler, filters)
 
 import subscriptions as S
+import ai_pool as AIP
 from rich_ui import edit_screen, heading, para, footer, rich_table, button_cell
 
 log = logging.getLogger("promo-bot.subs.ui")
@@ -485,7 +486,8 @@ async def dash_view(note=""):
             [B("👥 Subscribers", "sadm:subs:all:0"), B("🔎 Find User", "sadm:find")],
             [B("📦 Plans", "sadm:plans"), B("⏰ Expiry Check", "sadm:exp")],
             [B("📜 Log Channel", "sadm:logch"), B("🆘 Support", "sadm:sup")],
-            [B("🙋 Approved Users", "sadm:users"), B("📣 Broadcast", "sadm:bc")],
+            [B("🔑 Gemini Keys", "sadm:gem"), B("🙋 Approved Users", "sadm:users")],
+            [B("📣 Broadcast", "sadm:bc")],
             [B("👋 Welcome Msg", "sadm:wm"), B("🧾 Audit Log", "sadm:audit:0")],
             [B("🎁 Toggle free trial", "sadm:trial"), B("🎚 User Limits", "sadm:ulim")],
             [B("🔄 Verify pending now", "sadm:sync")],
@@ -727,6 +729,24 @@ async def logch_view(note=""):
     return (note + "\n\n" if note else "") + "\n".join(lines), rows
 
 
+async def gem_view(note: str = ""):
+    keys = await AIP.get_keys()
+    lines = ["🔑 <b>GEMINI API KEYS</b>", "",
+             "Premium plans ki AI replies in keys se chalti hain. Up to 3 keys; requests in sab keys par "
+             "round-robin mein bantti hain, taaki load ek key par na pade. Rate limit hit hone par us key "
+             "ko 1 minute ke liye skip karte hain.", ""]
+    for i in range(AIP.MAX_KEYS):
+        lines.append(f"Key {i + 1}: <code>{h(AIP.mask(keys[i]))}</code>" if i < len(keys) else f"Key {i + 1}: not set")
+    lines += ["", f"Model: <code>{h(AIP.GEMINI_MODEL)}</code>"]
+    rows = []
+    if len(keys) < AIP.MAX_KEYS:
+        rows.append([B("➕ Add key", "sadm:gemadd")])
+    if keys:
+        rows.append([B("🗑 Remove last key", "sadm:gemdel")])
+    rows.append([B("⬅️ Back", "sadm:home")])
+    return (note + "\n\n" if note else "") + "\n".join(lines), rows
+
+
 async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not _can_open(q.from_user):
@@ -803,6 +823,18 @@ async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
             ok = await S.log_event("🧪 Test message: the log channel is working.")
             return await _edit(q, *await logch_view("✅ Test sent." if ok else
                                                    "❌ Could not post. Check the channel ID and that the bot is an admin there."))
+        if a == "gem":
+            return await _edit(q, *await gem_view())
+        if a == "gemadd":
+            if len(await AIP.get_keys()) >= AIP.MAX_KEYS:
+                return await _edit(q, *await gem_view(f"❌ {AIP.MAX_KEYS} keys already set. Remove one first."))
+            return await _edit(q, *_prompt(ctx, "gem_key", "🔑 Gemini API key bhejein (AIza... se shuru hoti hai). "
+                                           "Message turant delete ho jayega.", back="sadm:gem"))
+        if a == "gemdel":
+            keys = await AIP.get_keys()
+            if keys:
+                await AIP.set_keys(keys[:-1])
+            return await _edit(q, *await gem_view("🗑 Last key removed." if keys else "No key to remove."))
         if a == "pl":
             return await _edit(q, *await plan_view(parts[2]))
         if a == "pnew":
@@ -965,6 +997,24 @@ async def sadm_text(update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data.pop("sadm", None)
             await S.run(S.STORE.audit, f"admin:{actor}", "plan_edit", st["pid"], {field: val})
             text, rows = await plan_view(st["pid"], "✅ Plan updated.")
+        elif act == "gem_key":
+            key = txt.strip()
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            if not key.startswith("AIza") or len(key) < 30:
+                raise ValueError("Ye Gemini API key jaisi nahi lagti (AIza... se shuru hoti hai). Dobara bhejein ya Cancel dabayein.")
+            if not await AIP.key_valid(key):
+                raise ValueError("Google ne ye key accept nahi ki. Google AI Studio mein check karke dobara bhejein.")
+            keys = await AIP.get_keys()
+            if len(keys) >= AIP.MAX_KEYS:
+                ctx.user_data.pop("sadm", None)
+                raise ValueError(f"{AIP.MAX_KEYS} keys already set. Pehle ek key hatayein.")
+            await AIP.set_keys(keys + [key])
+            ctx.user_data.pop("sadm", None)
+            await S.run(S.STORE.audit, f"admin:{actor}", "gemini_key_added", "-", {"count": len(keys) + 1})
+            text, rows = await gem_view("✅ Gemini key saved (encrypted).")
         elif act == "ulim_id":
             raw = txt.strip()
             if not raw.isdigit():

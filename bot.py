@@ -41,6 +41,7 @@ from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInv
 from database import Database, MongoSessionStore
 from pacing import AccountPacer
 import subscriptions as subs_core          # NEW: subscriptions + Razorpay
+import ai_pool as AIP                       # admin Gemini key pool for AI replies (premium only)
 import subscription_ui as subs_ui          # NEW: purchase flow + admin section
 from rich_ui import post_rich, rich_table, heading, para, footer, send_screen, edit_screen, button_cell
 
@@ -256,7 +257,7 @@ AUTO_REPLY_MENU = _inline_from_rows(
         ["✏️ Account Reply", "✏️ Control Bot Reply"],
         ["👁 Reply Preview"],
         ["🟢 Toggle Account Reply", "🟢 Toggle Bot Reply"],
-        ["🤖 AI Mode", "🔑 Groq API Key"],
+        ["🤖 AI Accounts", "🔑 Groq API Key"],
         ["📚 AI Profile"],
         ["⏱ Reply Cooldown", "📡 Reply Status"],
         ["⬅️ Back"],
@@ -2930,7 +2931,9 @@ def account_reply_handler(session_key: str):
         if key in _account_reply_pending:
             return
         # AI mode answers each message in a conversation; the long cooldown only limits canned replies.
-        ai_on = await reply_enabled("ai_reply_enabled", False)
+        # AI is per account. A plan without AI falls back to the canned text, never to silence.
+        acc_key = _session_client_keys.get(session_key, session_key)
+        ai_on = bool((await ai_acc_get(acc_key)).get("on")) and bool((await plan_caps(tenant_id()))["ai"])
         wait = AI_REPLY_COOLDOWN_SECONDS if ai_on else await reply_cooldown()
         if now - _account_reply_timestamps.get(key, -1e20) < wait:
             return
@@ -2939,7 +2942,7 @@ def account_reply_handler(session_key: str):
             return
         _account_reply_pending.add(key)
         try:
-            if await reply_enabled("ai_reply_enabled", False):
+            if ai_on:
                 ai_text = await ai_reply_for(session_key, event)
                 if ai_text:
                     await pacer.run(
@@ -3306,8 +3309,8 @@ HELP_SECTIONS = [
     ("🤖 Auto Reply",
      "✏️ Account Reply / Control Bot Reply: set the reply text.\n"
      "🟢 Toggle buttons: switch replies on or off.\n"
-     "🤖 AI Mode: replies with AI using your Groq API key. Accept the rules first.\n"
-     "📚 AI Profile: describe your business so the AI answers well.\n"
+     "🤖 AI Accounts: turn AI on per account (premium plans). Each account has its own profile.\n"
+     "📚 AI Profile: default profile for accounts that have none. Use the format shown.\n"
      "⏱ Reply Cooldown: limit how often one chat gets a reply.\n"
      "📡 Reply Status: see what is running."),
     ("✏️ Edit Bio",
@@ -3624,7 +3627,7 @@ def _premium_markup(markup):
 # ---- Plan limits: free trial vs admin-set plans
 BOT_BUTTON_TEXTS = {"🤖 Bot Accounts", "👤 Bot Accounts", "➕ Add Bot", "📊 Bot Stats", "📜 Bot Logs",
                     "🟢 Toggle Bot Auto Reply", "🟢 Toggle Group Reply", "⏱ Bot Reply Cooldown", "🗑 Remove Bot"}
-AI_BUTTON_TEXTS = {"🤖 AI Mode", "🔑 Groq API Key", "📚 AI Profile", "✅ I Accept These Rules"}
+AI_BUTTON_TEXTS = {"🤖 AI Accounts", "🔑 Groq API Key", "📚 AI Profile", "✅ I Accept These Rules"}
 LOCKED_TEXT = "🔒 This feature is not included in your current plan. Ask the admin to upgrade."
 _caps_cache: dict[int, tuple[float, dict, int]] = {}
 FULL_CAPS = {"max_accounts": None, "max_groups": None, "bot": True, "ai": True}
@@ -4077,36 +4080,109 @@ async def groq_key_valid(api_key: str) -> bool:
         return False
 
 
+AI_FORMAT_TEMPLATE = (
+    "📋 AI PROFILE FORMAT (copy karke bhariye; jo na batana ho wahan '-' likh dein):\n\n"
+    "Business / kaam:\n"
+    "Kya bechte ya sikhate hain:\n"
+    "Prices:\n"
+    "Timings:\n"
+    "Contact / location (sirf jo batana ho):\n"
+    "Process / delivery:\n"
+    "Aam sawal aur jawab:\n"
+    "Q: \n"
+    "A: \n"
+    "Bhasha: Hinglish\n"
+    "AI kya NAHI batayega:"
+)
+AI_PROFILE_PROMPT = "📚 Apna business profile bhejein (20–2000 characters). Format ye raha:\n\n"
+
+
+async def ai_acc_get(acc: str) -> dict:
+    """Per-account AI state: {on, profile, label, on_at}. Kept across remove and re-add of the account."""
+    raw = await db.get_setting(f"ai_acc:{acc}", None)
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+
+
+async def ai_index_get() -> dict:
+    """acc -> label for every account that has AI data, so a removed account's setup can be picked again."""
+    raw = await db.get_setting("ai_index", None)
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+
+
+async def ai_acc_put(acc: str, label: str, **changes) -> dict:
+    data = await ai_acc_get(acc)
+    data.update(changes)
+    data["label"] = str(label)[:64]
+    await db.set_setting(f"ai_acc:{acc}", json.dumps(data))
+    index = await ai_index_get()
+    index[acc] = data["label"]
+    await db.set_setting("ai_index", json.dumps(index))
+    return data
+
+
+async def _ai_active_labels() -> dict:
+    out = {}
+    for row in await session_store.get_sessions(enabled_only=True):
+        acc = _client_key_from_row(row)
+        out[acc] = str(row.get("first_name") or row.get("label") or acc)
+    return out
+
+
+async def _ai_label(acc: str) -> str:
+    data = await ai_acc_get(acc)
+    if data.get("label"):
+        return str(data["label"])
+    return (await _ai_active_labels()).get(acc) or (await ai_index_get()).get(acc) or acc
+
+
 async def ai_reply_for(session_key: str, event):
-    """Returns the AI reply text, or None to fall back to the normal auto-reply."""
+    """Returns the AI reply text, or None to fall back to the normal auto-reply.
+
+    Key order: admin Gemini pool (round-robin) first, then the operator's own Groq key as fallback.
+    The profile is the account's own profile, or the operator's default profile when the account has none.
+    """
     if not (await plan_caps(tenant_id()))["ai"]:
         log.info("AI reply skipped: current plan has no AI feature (operator %s)", tenant_id())
         return None
-    enc = await db.get_setting("ai_groq_key", None)
-    profile = ((await db.get_setting("ai_profile", "")) or "").strip()
+    acc = _session_client_keys.get(session_key, session_key)
+    data = await ai_acc_get(acc)
+    profile = (data.get("profile") or "").strip() or ((await db.get_setting("ai_profile", "")) or "").strip()
     accepted = await db.get_setting("ai_policy_accepted_at", None)
-    if not enc or not profile or not accepted:
+    pool_key = await AIP.pick_key()
+    groq_enc = None if pool_key else await db.get_setting("ai_groq_key", None)
+    if not profile or not accepted or not (pool_key or groq_enc):
         log.info("AI reply skipped: setup incomplete (key=%s profile=%s rules=%s, operator %s)",
-                 bool(enc), bool(profile), bool(accepted), tenant_id())
+                 bool(pool_key or groq_enc), bool(profile), bool(accepted), tenant_id())
         return None
     incoming = (getattr(event, "raw_text", "") or "").strip()
     if not incoming:
         return AI_MEDIA_REPLY
     if ai_is_risky(incoming):
         return AI_BLOCKED_REPLY
-    try:
-        api_key = fernet.decrypt(enc.encode()).decode()
-    except InvalidToken:
-        log.warning("Stored Groq key cannot be decrypted; AI reply skipped")
-        return None
+    if not pool_key:
+        try:
+            api_key = fernet.decrypt(groq_enc.encode()).decode()
+        except InvalidToken:
+            log.warning("Stored Groq key cannot be decrypted; AI reply skipped")
+            return None
     hist = _ai_history.setdefault((session_key, int(event.sender_id)), deque(maxlen=6))
     hist.append({"role": "user", "content": incoming[:800]})
     try:
-        reply = (await groq_chat(api_key, ai_system_prompt(profile), list(hist))).strip()[:500]
+        if pool_key:
+            raw = await AIP.gemini_chat(pool_key, ai_system_prompt(profile), list(hist))
+        else:
+            raw = await groq_chat(api_key, ai_system_prompt(profile), list(hist))
+        reply = (raw or "").strip()[:500]
     except Exception as e:
         hist.pop()
         status = getattr(getattr(e, "response", None), "status_code", None)
-        log.warning("Groq reply failed: %s status=%s", type(e).__name__, status)
+        log.warning("AI reply failed (%s): %s status=%s", "gemini" if pool_key else "groq", type(e).__name__, status)
         return None
     if not reply:
         hist.pop()
@@ -4117,13 +4193,107 @@ async def ai_reply_for(session_key: str, event):
 
 async def ai_status_text() -> str:
     accepted = bool(await db.get_setting("ai_policy_accepted_at", None))
-    has_key = bool(await db.get_setting("ai_groq_key", None))
-    has_profile = bool(((await db.get_setting("ai_profile", "")) or "").strip())
-    on = await reply_enabled("ai_reply_enabled", False)
+    has_key = bool(await AIP.get_keys()) or bool(await db.get_setting("ai_groq_key", None))
+    on_n = 0
+    for acc in await ai_index_get():
+        if (await ai_acc_get(acc)).get("on"):
+            on_n += 1
     yes = lambda b: "✅" if b else "❌"
     return ("🤖 <b>AI MODE</b>\n\n"
-            f"Status: <b>{'ON 🟢' if on else 'OFF 🔴'}</b>\n"
-            f"Rules accepted {yes(accepted)} · Groq key {yes(has_key)} · AI profile {yes(has_profile)}")
+            f"Accounts ON: <b>{on_n}</b>\n"
+            f"Rules accepted {yes(accepted)} · AI key {yes(has_key)}")
+
+
+async def ai_accounts_view(note: str = ""):
+    active = await _ai_active_labels()
+    accounts = {**(await ai_index_get()), **active}
+    lines = ["🤖 <b>AI ACCOUNTS</b>", "",
+             "AI sirf wahi account jawab dega jise aap ON karenge. Har account ki apni profile hogi. "
+             "Account hatane ke baad bhi uski profile yaad rahti hai, dobara add karne par wahi use hogi.", ""]
+    rows = []
+    if not accounts:
+        lines.append("Abhi koi account nahi hai. Pehle account add karein.")
+    for acc, label in sorted(accounts.items(), key=lambda kv: str(kv[1]).lower()):
+        data = await ai_acc_get(acc)
+        on = bool(data.get("on")) and acc in active
+        state_txt = "ON 🟢" if on else "OFF 🔴"
+        if acc not in active:
+            state_txt += " · removed"
+        lines.append(f"• {esc(str(label))} — {state_txt} · profile {'✅' if data.get('profile') else '❌'}")
+        rows.append([InlineKeyboardButton(f"⚙️ {str(label)[:30]}", callback_data=f"ai.a:{acc}")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="main:autoreply")])
+    body = (note + "\n\n" if note else "") + "\n".join(lines)
+    return body, InlineKeyboardMarkup(rows)
+
+
+async def ai_account_view(acc: str, note: str = ""):
+    active = await _ai_active_labels()
+    data = await ai_acc_get(acc)
+    label = await _ai_label(acc)
+    on = bool(data.get("on")) and acc in active
+    prof = (data.get("profile") or "").strip()
+    lines = [f"🤖 <b>AI — {esc(label)}</b>", "", f"Status: <b>{'ON 🟢' if on else 'OFF 🔴'}</b>"]
+    if acc not in active:
+        lines.append("Ye account abhi add nahi hai. Profile yahin rahegi; ON sirf active account par hoga.")
+    lines.append(f"Profile: {'saved ✅' if prof else 'not set ❌'}")
+    if prof:
+        lines += ["", "<b>Saved profile:</b>", esc(prof[:600]) + ("…" if len(prof) > 600 else "")]
+    lines += ["", "ON karne par owner ko log channel mein notification jayega."]
+    rows = [[InlineKeyboardButton("⏹ Turn OFF" if on else "▶️ Turn ON", callback_data=f"ai.t:{acc}")],
+            [InlineKeyboardButton("📚 Edit profile", callback_data=f"ai.p:{acc}"),
+             InlineKeyboardButton("📋 Format", callback_data=f"ai.f:{acc}")],
+            [InlineKeyboardButton("🗑 Clear profile", callback_data=f"ai.c:{acc}")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="ai.list")]]
+    body = (note + "\n\n" if note else "") + "\n".join(lines)
+    return body, InlineKeyboardMarkup(rows)
+
+
+async def _ai_edit(q, body, markup):
+    try:
+        await q.edit_message_text(body, parse_mode=ParseMode.HTML, reply_markup=markup,
+                                  disable_web_page_preview=True)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.warning("AI screen edit failed: %s", exc)
+
+
+async def ai_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = update.effective_user.id
+    await q.answer()
+    action, _, acc = q.data[3:].partition(":")          # "ai.<action>:<account>"
+    if action == "list":
+        body, markup = await ai_accounts_view()
+    elif action == "a":
+        body, markup = await ai_account_view(acc)
+    elif action == "t":
+        active = await _ai_active_labels()
+        data = await ai_acc_get(acc)
+        label = await _ai_label(acc)
+        if data.get("on"):
+            await ai_acc_put(acc, label, on=False)
+            note = "⏹ AI OFF. Profile saved hai, dobara ON kar sakte hain."
+        elif acc not in active:
+            note = "❌ Ye account abhi add nahi hai. Pehle account add karein."
+        elif not (data.get("profile") or "").strip():
+            note = "❌ Pehle profile set karein (📚 Edit profile ya 📋 Format)."
+        else:
+            await ai_acc_put(acc, label, on=True, on_at=datetime.now(timezone.utc).isoformat())
+            await subs_core.log_event(f"🤖 AI ON · operator <code>{tenant_id()}</code> · account <b>{esc(label)}</b> "
+                                      f"(<code>{esc(acc)}</code>)")
+            note = "🟢 AI ON. Ab ye account AI se replies dega."
+        body, markup = await ai_account_view(acc, note)
+    elif action == "p":
+        state[uid] = f"await_ai_profile:{acc}"
+        return await q.message.reply_text(AI_PROFILE_PROMPT + AI_FORMAT_TEMPLATE, reply_markup=AUTO_REPLY_MENU)
+    elif action == "f":
+        return await q.message.reply_text(AI_FORMAT_TEMPLATE)
+    elif action == "c":
+        await ai_acc_put(acc, await _ai_label(acc), profile="", on=False)
+        body, markup = await ai_account_view(acc, "🗑 Profile cleared, AI OFF.")
+    else:
+        return
+    await _ai_edit(q, body, markup)
 
 
 async def ai_menu_action(update: Update, uid: int, text: str):
@@ -4132,25 +4302,22 @@ async def ai_menu_action(update: Update, uid: int, text: str):
         await db.set_setting("ai_policy_accepted_at", datetime.now(timezone.utc).isoformat())
         return await msg.reply_text("✅ Rules accepted.\n\n" + await ai_status_text(),
                                     parse_mode=ParseMode.HTML, reply_markup=AUTO_REPLY_MENU)
-    if text == "🤖 AI Mode":
+    if text == "🤖 AI Accounts":
         if not await db.get_setting("ai_policy_accepted_at", None):
             return await msg.reply_text(AI_POLICY_TEXT, parse_mode=ParseMode.HTML, reply_markup=AI_POLICY_MENU)
-        if not await db.get_setting("ai_groq_key", None):
-            return await msg.reply_text("❌ Pehle 🔑 Groq API Key set karein.", reply_markup=AUTO_REPLY_MENU)
-        if not ((await db.get_setting("ai_profile", "")) or "").strip():
-            return await msg.reply_text("❌ Pehle 📚 AI Profile set karein.", reply_markup=AUTO_REPLY_MENU)
-        now_on = await reply_enabled("ai_reply_enabled", False)
-        await db.set_setting("ai_reply_enabled", "false" if now_on else "true")
-        return await msg.reply_text(await ai_status_text(), parse_mode=ParseMode.HTML, reply_markup=AUTO_REPLY_MENU)
+        body, markup = await ai_accounts_view()
+        return await msg.reply_text(body, parse_mode=ParseMode.HTML, reply_markup=markup,
+                                    disable_web_page_preview=True)
     if text == "🔑 Groq API Key":
         state[uid] = "await_groq_key"
         return await msg.reply_text("🔑 Apni Groq API key bhejein (gsk_...). Message turant delete ho jayega. "
-                                    "Cancel ke liye Back dabayein.", reply_markup=AUTO_REPLY_MENU)
+                                    "Cancel ke liye Back dabayein. (Admin ki Gemini keys ho to wahi use hoti hain.)",
+                                    reply_markup=AUTO_REPLY_MENU)
     if text == "📚 AI Profile":
         state[uid] = "await_ai_profile"
         return await msg.reply_text(
-            "📚 Apna business likhein (20–2000 characters): aap kya bechte/sikhate hain, prices, timings, "
-            "FAQ. AI sirf isi ke andar jawab dega.", reply_markup=AUTO_REPLY_MENU)
+            "📚 Default profile (jis account ki apni profile nahi hogi wahan ye use hogi). 20–2000 characters:\n\n"
+            + AI_FORMAT_TEMPLATE, reply_markup=AUTO_REPLY_MENU)
 
 
 async def ai_text_input(update: Update, uid: int, current: str, text: str):
@@ -4158,6 +4325,16 @@ async def ai_text_input(update: Update, uid: int, current: str, text: str):
     state.pop(uid, None)
     if text in {"⬅️ Back", "❌ Cancel"}:
         return await msg.reply_text("Cancelled.", reply_markup=AUTO_REPLY_MENU)
+    if current.startswith("await_ai_profile:"):
+        acc = current.split(":", 1)[1]
+        profile = text.strip()
+        if not 20 <= len(profile) <= 2000:
+            state[uid] = current
+            return await msg.reply_text("❌ 20 se 2000 characters ke beech bhejein.")
+        await ai_acc_put(acc, await _ai_label(acc), profile=profile)
+        body, markup = await ai_account_view(acc, "✅ Profile saved.")
+        return await msg.reply_text(body, parse_mode=ParseMode.HTML, reply_markup=markup,
+                                    disable_web_page_preview=True)
     if current == "await_groq_key":
         key = text.strip()
         await safe_delete_message(msg)
@@ -4175,7 +4352,7 @@ async def ai_text_input(update: Update, uid: int, current: str, text: str):
         state[uid] = current
         return await msg.reply_text("❌ 20 se 2000 characters ke beech bhejein.")
     await db.set_setting("ai_profile", profile)
-    return await msg.reply_text("✅ AI profile saved.\n\n" + await ai_status_text(),
+    return await msg.reply_text("✅ Default AI profile saved.\n\n" + await ai_status_text(),
                                 parse_mode=ParseMode.HTML, reply_markup=AUTO_REPLY_MENU)
 
 
@@ -4312,12 +4489,12 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await coadmin_text(update, uid, text)
     if current in ("await_front_text", "await_free_tag"):
         return await look_text_input(update, uid, current, text)
-    if current in ("await_groq_key", "await_ai_profile"):
+    if isinstance(current, str) and (current == "await_groq_key" or current.startswith("await_ai_profile")):
         return await ai_text_input(update, uid, current, text)
     if text in BOT_BUTTON_TEXTS or text in AI_BUTTON_TEXTS:
         if text in _hidden_for(await plan_caps(uid)):
             return await update.message.reply_text(LOCKED_TEXT)
-    if text in {"🤖 AI Mode", "🔑 Groq API Key", "📚 AI Profile", "✅ I Accept These Rules"}:
+    if text in {"🤖 AI Accounts", "🔑 Groq API Key", "📚 AI Profile", "✅ I Accept These Rules"}:
         return await ai_menu_action(update, uid, text)
     if text == "⬅️ Back":
         state.pop(uid, None)
@@ -6200,6 +6377,7 @@ def main():
     app.add_handler(CallbackQueryHandler(authorized_handler(admin_callback), pattern=r"^adm:(?:home|maint|users|back|acc|cleanpre|cleanok)$"))
     app.add_handler(CallbackQueryHandler(co_admin_callback, pattern=r"^coa:"))
     app.add_handler(CallbackQueryHandler(authorized_handler(group_targets_callback), pattern=r"^gt\."))
+    app.add_handler(CallbackQueryHandler(authorized_handler(ai_callback), pattern=r"^ai\.(?:list|[atpfc]:[0-9a-fA-F]+)$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(look_callback), pattern=r"^(?:adm:(?:look|menu|emoji|btnemoji|front|fbio)|mnu:[ehrx]:\d+|emj:(?:toggle|add|d:\d+)|bem:(?:p:\d+|x:\d+)|frt:[er]|fbio:(?:t|tg|run))$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(bio_pick_callback), pattern=r"^bio_pick:(?:bot|user):\d+$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(migrate_session_callback), pattern=r"^mig:(?:keep|[0-9a-fA-F]{12,})$"))
