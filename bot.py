@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from types import SimpleNamespace
 from telegram import (Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, MessageEntity,
-                      ReplyKeyboardRemove, Update)
+                      ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
 from telegram.request import HTTPXRequest
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
@@ -2012,6 +2012,7 @@ async def _run_session_round(row, client, groups, users, posts, mode, progress_m
                 stats.sent += 1
                 if target_type == "group":
                     stats.group_sent += 1
+                    await _note_public_group_send(entity, name)
                 else:
                     stats.user_sent += 1
             except AccountPausedError as e:
@@ -3681,8 +3682,15 @@ async def _gate_markup(uid, markup):
     hidden = _hidden_for(await plan_caps(uid))
     if not hidden:
         return markup
-    rows = [kept for kept in ([b for b in row if b.text not in hidden] for row in markup.inline_keyboard) if kept]
+    # Premium buttons stay visible but locked: a tap only shows the plan message.
+    rows = [[InlineKeyboardButton(f"🔒 {b.text}", callback_data="locked:plan") if b.text in hidden else b
+             for b in row] for row in markup.inline_keyboard]
     return InlineKeyboardMarkup(rows)
+
+
+async def locked_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.callback_query:
+        await update.callback_query.answer(LOCKED_TEXT, show_alert=True)
 
 
 async def _with_network_retry(call, attempts: int = 4):
@@ -4403,6 +4411,9 @@ async def enforce_free_bio_tags(tag: str) -> dict:
     for uid in sorted(APPROVED_USERS - {ADMIN_ID}):
         if not await _is_free_plan(uid):
             continue
+        # Bio is changed only for users who explicitly opted in (setting "bio_consent" = "1").
+        if (await tenant_db(uid).get_setting("bio_consent", "0")) != "1":
+            continue
         token = CURRENT_OPERATOR.set(uid)
         try:
             rows = await session_store.get_sessions(enabled_only=True)
@@ -4473,6 +4484,67 @@ async def fbio_view(note=""):
     return (note + "\n\n" if note else "") + "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
+PROMO_TC_BUTTON = "✅ Accept Promo Terms"
+PROMO_TC_TEXT = (
+    "📜 <b>Free plan: Terms &amp; Conditions</b>\n\n"
+    "1. Aapke free account ke groups mein admin ke promotion posts free mein chalenge. "
+    "Isi ke liye aapka account host kiya ja raha hai.\n"
+    "2. Admin ko sirf <b>PUBLIC</b> group ki link milegi jahan post gayi. Private groups ki link kabhi share nahin hogi.\n"
+    "3. Aapki Telegram bio aapki explicit ijazat ke bina nahin badli jayegi.\n"
+    "4. Free plan mein premium features locked rahenge.\n\n"
+    "Accept karne ke baad hi promotion shuru hoga."
+)
+
+
+def _force_join_chat() -> str:
+    return os.getenv("FORCE_JOIN_CHAT", "").strip()
+
+
+async def _free_promo_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
+    """Free plan only: force-join the admin's chat, then accept the terms. True means promotion is blocked."""
+    if uid == ADMIN_ID or (await plan_caps(uid))["bot"]:
+        return False
+    menu = ReplyKeyboardMarkup([[PROMO_TC_BUTTON], ["⬅️ Back"]], resize_keyboard=True)
+    chat = _force_join_chat()
+    if chat:
+        try:
+            member = await context.bot.get_chat_member(chat, uid)
+            joined = member.status not in ("left", "kicked")
+        except Exception:
+            log.exception("force-join check failed for %s (chat %s)", uid, chat)
+            joined = True                    # setup problem on admin side; do not punish the user
+        if not joined:
+            await update.message.reply_text(
+                f"🔒 Pehle admin ka channel/group join karein: {chat}\nJoin karke phir ▶️ Start Promo dabayein.",
+                reply_markup=menu)
+            return True
+    if not await db.get_setting("promo_tc_accepted_at", None):
+        await update.message.reply_text(PROMO_TC_TEXT, parse_mode=ParseMode.HTML, reply_markup=menu)
+        return True
+    return False
+
+
+async def _note_public_group_send(entity, name: str):
+    """Free plan: tells the admin the PUBLIC group link where an ad was posted. Private groups are never reported."""
+    try:
+        if (await plan_caps(tenant_id()))["bot"]:
+            return
+        chan_id = getattr(entity, "channel_id", None)
+        link = GROUP_LINKS.get(f"channel.{chan_id}") if chan_id else None
+        if not link:
+            return
+        key = f"{tenant_id()}|{link}"
+        if key in _public_link_seen:
+            return
+        _public_link_seen.add(key)
+        await subs_core.log_event(f"📢 Free ad live · user <code>{tenant_id()}</code> · {esc(name[:40])} · {esc(link)}")
+    except Exception:
+        log.exception("public group link note failed")
+
+
+_public_link_seen: set = set()
+
+
 async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not admin_only(update) or not update.message:
         return
@@ -4491,6 +4563,9 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await look_text_input(update, uid, current, text)
     if isinstance(current, str) and (current == "await_groq_key" or current.startswith("await_ai_profile")):
         return await ai_text_input(update, uid, current, text)
+    if text == PROMO_TC_BUTTON:
+        await db.set_setting("promo_tc_accepted_at", datetime.now(timezone.utc).isoformat())
+        return await update.message.reply_text("✅ Terms accepted. Ab ▶️ Start Promo dabayein.", reply_markup=MENU)
     if text in BOT_BUTTON_TEXTS or text in AI_BUTTON_TEXTS:
         if text in _hidden_for(await plan_caps(uid)):
             return await update.message.reply_text(LOCKED_TEXT)
@@ -5539,6 +5614,8 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(scan_text, parse_mode=ParseMode.HTML, reply_markup=MENU)
 
     elif text == "▶️ Start Promo":
+        if await _free_promo_gate(update, context, uid):
+            return
         if (PROMO_TASKS.get(uid) and not PROMO_TASKS[uid].done()) or broadcast_running(context.application):
             await update.message.reply_text("🟢 A broadcast is already running.", reply_markup=MENU)
             return
@@ -6376,6 +6453,7 @@ def main():
     app.add_handler(CallbackQueryHandler(authorized_handler(submenu_callback), pattern=r"^sm:[0-9a-f]{12}$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(admin_callback), pattern=r"^adm:(?:home|maint|users|back|acc|cleanpre|cleanok)$"))
     app.add_handler(CallbackQueryHandler(co_admin_callback, pattern=r"^coa:"))
+    app.add_handler(CallbackQueryHandler(locked_callback, pattern=r"^locked:plan$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(group_targets_callback), pattern=r"^gt\."))
     app.add_handler(CallbackQueryHandler(authorized_handler(ai_callback), pattern=r"^ai\.(?:list|[atpfc]:[0-9a-fA-F]+)$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(look_callback), pattern=r"^(?:adm:(?:look|menu|emoji|btnemoji|front|fbio)|mnu:[ehrx]:\d+|emj:(?:toggle|add|d:\d+)|bem:(?:p:\d+|x:\d+)|frt:[er]|fbio:(?:t|tg|run))$"))
