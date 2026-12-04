@@ -4163,7 +4163,7 @@ async def ai_reply_for(session_key: str, event):
     profile = (data.get("profile") or "").strip() or ((await db.get_setting("ai_profile", "")) or "").strip()
     accepted = await db.get_setting("ai_policy_accepted_at", None)
     pool_key = await AIP.pick_key()
-    groq_enc = None if pool_key else await db.get_setting("ai_groq_key", None)
+    groq_enc = await db.get_setting("ai_groq_key", None)
     if not profile or not accepted or not (pool_key or groq_enc):
         log.info("AI reply skipped: setup incomplete (key=%s profile=%s rules=%s, operator %s)",
                  bool(pool_key or groq_enc), bool(profile), bool(accepted), tenant_id())
@@ -4173,25 +4173,27 @@ async def ai_reply_for(session_key: str, event):
         return AI_MEDIA_REPLY
     if ai_is_risky(incoming):
         return AI_BLOCKED_REPLY
-    if not pool_key:
-        try:
-            api_key = fernet.decrypt(groq_enc.encode()).decode()
-        except InvalidToken:
-            log.warning("Stored Groq key cannot be decrypted; AI reply skipped")
-            return None
     hist = _ai_history.setdefault((session_key, int(event.sender_id)), deque(maxlen=6))
     hist.append({"role": "user", "content": incoming[:800]})
-    try:
-        if pool_key:
+    reply = ""
+    # Gemini first. If it has no key or fails (rate limit, bad key, network), the operator's Groq key answers.
+    if pool_key:
+        try:
             raw = await AIP.gemini_chat(pool_key, ai_system_prompt(profile), list(hist))
-        else:
+            reply = (raw or "").strip()[:500]
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            log.warning("AI reply via Gemini failed: %s status=%s; trying Groq", type(e).__name__, status)
+    if not reply and groq_enc:
+        try:
+            api_key = fernet.decrypt(groq_enc.encode()).decode()
             raw = await groq_chat(api_key, ai_system_prompt(profile), list(hist))
-        reply = (raw or "").strip()[:500]
-    except Exception as e:
-        hist.pop()
-        status = getattr(getattr(e, "response", None), "status_code", None)
-        log.warning("AI reply failed (%s): %s status=%s", "gemini" if pool_key else "groq", type(e).__name__, status)
-        return None
+            reply = (raw or "").strip()[:500]
+        except InvalidToken:
+            log.warning("Stored Groq key cannot be decrypted; Groq skipped")
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            log.warning("AI reply via Groq failed: %s status=%s", type(e).__name__, status)
     if not reply:
         hist.pop()
         return None
