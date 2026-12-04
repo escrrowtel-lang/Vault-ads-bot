@@ -23,9 +23,17 @@ GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 COOLDOWN_429 = 60
 SETTING_KEY = "gemini_keys"
 
-_fernet = Fernet(os.environ["FERNET_KEY"].encode())
+_fernet_obj = None
 _rr = {"next": 0}
 _cooling: dict[str, float] = {}
+
+
+def _fernet() -> Fernet:
+    # Read the key on first use: bot.py imports this module before load_dotenv() runs.
+    global _fernet_obj
+    if _fernet_obj is None:
+        _fernet_obj = Fernet(os.environ["FERNET_KEY"].encode())
+    return _fernet_obj
 
 
 def mask(key: str) -> str:
@@ -45,14 +53,14 @@ async def get_keys() -> list[str]:
     keys = []
     for blob in blobs[:MAX_KEYS]:
         try:
-            keys.append(_fernet.decrypt(blob.encode()).decode())
+            keys.append(_fernet().decrypt(blob.encode()).decode())
         except InvalidToken:
             log.warning("A stored Gemini key cannot be decrypted; it is skipped")
     return keys
 
 
 async def set_keys(keys: list[str]) -> None:
-    blobs = [_fernet.encrypt(k.encode()).decode() for k in keys[:MAX_KEYS]]
+    blobs = [_fernet().encrypt(k.encode()).decode() for k in keys[:MAX_KEYS]]
     await subs_core.run(subs_core.STORE.set_setting, SETTING_KEY, json.dumps(blobs))
 
 
