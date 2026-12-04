@@ -617,6 +617,52 @@ async def payment_log(text: str) -> bool:
         return False
 
 
+_FREE_CACHE = {"at": 0.0, "chat": ""}
+_FREE_SEEN_LOCK = asyncio.Lock()
+
+
+async def set_free_ads_channel(value: str) -> None:
+    """Admin sets the channel that receives public-group notices from free accounts ('' clears it)."""
+    await run(STORE.set_setting, "free_ads_channel", value)
+    _FREE_CACHE.update(at=time.monotonic(), chat=value)
+
+
+async def free_ads_log(text: str) -> bool:
+    """Posts free-account ad notices to the free-ads channel. Falls back to the log channel when none is set."""
+    try:
+        bot = LOG_BOT["bot"]
+        if not STORE or bot is None:
+            return False
+        if time.monotonic() - _FREE_CACHE["at"] > 60:
+            _FREE_CACHE["chat"] = await run(STORE.get_setting, "free_ads_channel")
+            _FREE_CACHE["at"] = time.monotonic()
+        chat = (_FREE_CACHE["chat"] or "").strip()
+        if not chat:
+            return await log_event(text)
+        chat_id = int(chat) if chat.lstrip("-").isdigit() else chat
+        await bot.send_message(chat_id=chat_id, text=text[:4000], parse_mode="HTML", disable_web_page_preview=True)
+        return True
+    except Exception as e:
+        log.warning("free ads channel post failed: %s", type(e).__name__)
+        return False
+
+
+async def free_link_first_time(link: str) -> bool:
+    """True only the first time a public group link is seen. Stored, so a restart does not repeat it."""
+    if not STORE:
+        return False
+    async with _FREE_SEEN_LOCK:
+        try:
+            seen = json.loads(await run(STORE.get_setting, "free_ads_links") or "[]")
+        except ValueError:
+            seen = []
+        if link in seen:
+            return False
+        seen = (seen + [link])[-5000:]
+        await run(STORE.set_setting, "free_ads_links", json.dumps(seen))
+        return True
+
+
 async def _notify(uid, text):
     try:
         if HOOKS.get("notify"):

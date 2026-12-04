@@ -725,7 +725,9 @@ async def logch_view(note=""):
     rows = [[B("✏️ Set channel", "sadm:logset")], [B("🧪 Send test", "sadm:logtest")],
             [B("🗑 Remove channel", "sadm:logclr")],
             [B("💳 Set payment channel", "sadm:paylog")], [B("🧪 Test payment channel", "sadm:paylogtest")],
-            [B("🗑 Remove payment channel", "sadm:paylogclr")], [B("⬅️ Back", "sadm:home")]]
+            [B("🗑 Remove payment channel", "sadm:paylogclr")],
+            [B("📢 Set free-ads channel", "sadm:fach")], [B("🗑 Remove free-ads channel", "sadm:fachclr")],
+            [B("⬅️ Back", "sadm:home")]]
     return (note + "\n\n" if note else "") + "\n".join(lines), rows
 
 
@@ -812,6 +814,13 @@ async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
         if a == "paylog":
             return await _edit(q, *_prompt(ctx, "paylog", "💳 Send the <b>payment</b> channel ID (like -1001234567890) "
                                            "or the @channel username.", back="sadm:logch"))
+        if a == "fach":
+            return await _edit(q, *_prompt(ctx, "fach", "📢 Send the <b>free-ads</b> channel ID (like -1001234567890) "
+                                           "or the @channel username. Free accounts' public group links come here.",
+                                           back="sadm:logch"))
+        if a == "fachclr":
+            await S.set_free_ads_channel("")
+            return await _edit(q, *await logch_view("🗑 Free-ads channel removed. Notices go to the log channel now."))
         if a == "paylogclr":
             await S.set_payment_channel("")
             return await _edit(q, *await logch_view("🗑 Payment channel removed. Payments go to the log channel now."))
@@ -1041,6 +1050,16 @@ async def sadm_text(update, ctx: ContextTypes.DEFAULT_TYPE):
                 raise ValueError("Could not post to that channel. Add this bot as an admin there and send the ID again.")
             ctx.user_data.pop("sadm", None)
             text, rows = await logch_view("✅ Payment channel saved.")
+        elif act == "fach":
+            chat = txt.strip()
+            if not chat or len(chat) > 64 or " " in chat:
+                raise ValueError("Send a channel ID like -1001234567890 or @channelname.")
+            await S.set_free_ads_channel(chat)
+            if not await S.free_ads_log("✅ Free-ads channel connected. Public group links of free ads will be posted here."):
+                await S.set_free_ads_channel("")
+                raise ValueError("Could not post to that channel. Add this bot as an admin there and send the ID again.")
+            ctx.user_data.pop("sadm", None)
+            text, rows = await logch_view("✅ Free-ads channel saved.")
         elif act == "logch":
             chat = txt.strip()
             if not chat or len(chat) > 64 or " " in chat:

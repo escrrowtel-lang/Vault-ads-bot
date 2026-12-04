@@ -4533,16 +4533,12 @@ async def _note_public_group_send(entity, name: str):
         link = GROUP_LINKS.get(f"channel.{chan_id}") if chan_id else None
         if not link:
             return
-        key = f"{tenant_id()}|{link}"
-        if key in _public_link_seen:
+        # One notice per public group link, ever: the same channel never gets a second message.
+        if not await subs_core.free_link_first_time(link):
             return
-        _public_link_seen.add(key)
-        await subs_core.log_event(f"📢 Free ad live · user <code>{tenant_id()}</code> · {esc(name[:40])} · {esc(link)}")
+        await subs_core.free_ads_log(f"📢 Free ad live · user <code>{tenant_id()}</code> · {esc(name[:40])} · {esc(link)}")
     except Exception:
         log.exception("public group link note failed")
-
-
-_public_link_seen: set = set()
 
 
 async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
