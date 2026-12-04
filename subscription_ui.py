@@ -837,7 +837,7 @@ async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
         if a == "gemadd":
             if len(await AIP.get_keys()) >= AIP.MAX_KEYS:
                 return await _edit(q, *await gem_view(f"❌ {AIP.MAX_KEYS} keys already set. Remove one first."))
-            return await _edit(q, *_prompt(ctx, "gem_key", "🔑 Gemini API key bhejein (AIza... se shuru hoti hai). "
+            return await _edit(q, *_prompt(ctx, "gem_key", "🔑 Gemini API key bhejein (AI Studio ki poori key). "
                                            "Message turant delete ho jayega.", back="sadm:gem"))
         if a == "gemdel":
             keys = await AIP.get_keys()
@@ -1012,8 +1012,10 @@ async def sadm_text(update, ctx: ContextTypes.DEFAULT_TYPE):
                 await msg.delete()
             except Exception:
                 pass
-            if not key.startswith("AIza") or len(key) < 30:
-                raise ValueError("Ye Gemini API key jaisi nahi lagti (AIza... se shuru hoti hai). Dobara bhejein ya Cancel dabayein.")
+            # Google issues keys with more than one prefix (AIza... and AQ....), so only the shape is checked here;
+            # Google itself decides validity below.
+            if len(key) < 20 or any(ch.isspace() for ch in key):
+                raise ValueError("Ye Gemini API key jaisi nahi lagti. Poori key copy karke dobara bhejein ya Cancel dabayein.")
             if not await AIP.key_valid(key):
                 raise ValueError("Google ne ye key accept nahi ki. Google AI Studio mein check karke dobara bhejein.")
             keys = await AIP.get_keys()
