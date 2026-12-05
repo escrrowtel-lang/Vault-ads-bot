@@ -4521,9 +4521,14 @@ PROMO_TC_CAPTION = (
     "📜 <b>Free plan: Terms &amp; Conditions + Privacy Policy</b>\n\n"
     "Upar di gayi PDF padhein. Accept karne ke baad hi promotion shuru hoga.\n"
     "Accept karne ke baad aapki bio mein admin ka vote username aur support channel lagega.\n\n"
-    "💡 Bio mein username nahin chahiye? <b>₹30 ka paid plan</b> le sakte hain. "
-    "Paid plan mein bio mein koi username nahin lagega. "
-    "Plan ke liye Purchase Subscription dekhein."
+    "💡 Bio mein username nahin chahiye? <b>₹30 ka plan</b> le sakte hain. "
+    "Us plan mein free features same rahenge aur bio mein koi username nahin lagega. "
+    "Plan ke liye 💎 Purchase Subscription dekhein."
+)
+PROMO_TC_CAPTION_NO_BIO = (
+    "📜 <b>Free plan: Terms &amp; Conditions + Privacy Policy</b>\n\n"
+    "Upar di gayi PDF padhein. Accept karne ke baad hi promotion shuru hoga.\n"
+    "Aapke plan mein bio mein koi username nahin lagega."
 )
 
 
@@ -4550,13 +4555,14 @@ async def _free_promo_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, u
                 reply_markup=menu)
             return True
     if not await db.get_setting("promo_tc_accepted_at", None):
+        caption = PROMO_TC_CAPTION if await _is_free_plan(uid) else PROMO_TC_CAPTION_NO_BIO
         if PROMO_TC_PDF.exists():
             with PROMO_TC_PDF.open("rb") as fh:
                 await update.message.reply_document(fh, filename="free_plan_terms.pdf",
-                                                    caption=PROMO_TC_CAPTION, parse_mode=ParseMode.HTML,
+                                                    caption=caption, parse_mode=ParseMode.HTML,
                                                     reply_markup=menu)
         else:
-            await update.message.reply_text(PROMO_TC_CAPTION, parse_mode=ParseMode.HTML, reply_markup=menu)
+            await update.message.reply_text(caption, parse_mode=ParseMode.HTML, reply_markup=menu)
         return True
     return False
 
@@ -4600,7 +4606,8 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Acceptance also turns on the free-plan bio tag (bio_consent) for this user only.
         accepted_at = datetime.now(timezone.utc).isoformat()
         await db.set_setting("promo_tc_accepted_at", accepted_at)
-        await db.set_setting("bio_consent", "1")
+        if await _is_free_plan(tenant_id()):          # only the free trial gets the bio tag
+            await db.set_setting("bio_consent", "1")
         return await update.message.reply_text("✅ Terms accepted. Ab ▶️ Start Promo dabayein.", reply_markup=MENU)
     if text in BOT_BUTTON_TEXTS or text in AI_BUTTON_TEXTS:
         if text in _hidden_for(await plan_caps(uid)):
