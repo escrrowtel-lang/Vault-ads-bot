@@ -33,7 +33,10 @@ SWEEP_SECONDS = 60
 PAGE_SIZE = 8
 # Free trial limits: 1 account, no Bot feature, no AI auto reply.
 TRIAL_CAPS = {"max_accounts": 1, "max_groups": 5, "bot": False, "ai": False}
-TRIAL_DAYS = 7                    # free trial length for every new user (one per Telegram user)
+# Free access has no expiry of its own: one grant per Telegram user, for as long as the
+# admin keeps it switched on (Admin Panel -> Subscriptions -> toggle). Turning it off only
+# stops new grants; it does not revoke users who already have free access.
+TRIAL_DAYS = 36500
 
 
 # ----------------------------------------------------------------- config / helpers
@@ -1004,22 +1007,23 @@ async def _background_loop():
 
 
 async def start_trial(uid: int, name: str = "") -> tuple[bool, str]:
-    """Free trial: once per Telegram user, grants full access for TRIAL_DAYS. No payment involved."""
+    """Free access: once per Telegram user, while the admin keeps it switched on. No payment, no expiry."""
     if not STORE:
         return False, "Subscriptions are temporarily unavailable. Please try again shortly."
     if not await run(STORE.trial_enabled):
-        return False, "The free trial is not available right now."
+        return False, "Free access is not available right now."
     async with user_lock(uid):
         if await run(STORE.has_sub_record, uid):
-            return False, "You have already used your free trial or had a subscription. Please choose a paid plan."
+            return False, "You have already used your free access or had a subscription. Please choose a paid plan."
         was_approved = bool(HOOKS["is_approved"](uid))
         ref = f"trial_{int(uid)}"
-        sub, _applied = await run(STORE.apply_subscription, uid, "trial", "Free Trial", TRIAL_DAYS, ref, was_approved,
+        sub, _applied = await run(STORE.apply_subscription, uid, "trial", "Free Access", TRIAL_DAYS, ref, was_approved,
                                   manual=True)
         await HOOKS["grant"](uid)
         await run(STORE.audit, f"user:{uid}", "trial_started", ref, {"days": TRIAL_DAYS, "name": name[:40]})
-        await log_event(f"🎁 Free trial started · user <code>{uid}</code> · {_h(name[:40])}")
-    return True, (f"🎁 <b>Free trial started!</b>\nFull access is active until <b>{fmt_dt(sub['expires_at'])}</b>.\n\n"
+        await log_event(f"🎁 Free access started · user <code>{uid}</code> · {_h(name[:40])}")
+    return True, ("🎁 <b>Free access is active!</b>\n\n"
+                  "Premium features (Bot replies, AI) are not included in free access.\n\n"
                   "Tap below to open the bot.")
 
 
