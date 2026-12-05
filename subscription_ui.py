@@ -101,7 +101,7 @@ async def welcome_view(uid=None):
     if S.STORE and uid is not None:
         try:
             if await S.run(S.STORE.trial_enabled) and not await S.run(S.STORE.has_sub_record, uid):
-                rows.append([B(f"🎁 Start free {S.TRIAL_DAYS}-day trial", "sub:trial")])
+                rows.append([B("🎁 Get Free Access", "sub:trial")])
         except Exception:
             log.warning("could not check trial eligibility")
     rows.append([B("💎 Purchase Subscription", "sub:home")])
@@ -471,7 +471,7 @@ async def dash_view(note=""):
               "<b>Subscribers</b>",
               f"  ✅ Active: <b>{st['active']}</b>  ·  ⌛ Expired: {st['expired']}  ·  🚫 Ended: {st['revoked']}",
               f"  ⏰ Expiring in 3 days: {st['exp3']}  ·  in 7 days: {st['exp7']}",
-              f"  🎁 Free trial: {'ON' if trial_on else 'OFF'}  ·  trials started: {trials_n}",
+              f"  🎁 Free access: {'ON' if trial_on else 'OFF'}  ·  granted so far: {trials_n}",
               "", "<b>Payments</b>",
               f"  💰 Revenue: <b>{S.fmt_inr(st['revenue_all'])}</b> total · {S.fmt_inr(st['revenue_30d'])} last 30 days",
               f"  ✅ Paid: {st['pay_paid']}  ·  ⏳ Pending: {st['pay_pending']}  ·  ⚠️ Other: {st['pay_other']}",
@@ -489,7 +489,7 @@ async def dash_view(note=""):
             [B("🔑 Gemini Keys", "sadm:gem"), B("🙋 Approved Users", "sadm:users")],
             [B("📣 Broadcast", "sadm:bc")],
             [B("👋 Welcome Msg", "sadm:wm"), B("🧾 Audit Log", "sadm:audit:0")],
-            [B("🎁 Toggle free trial", "sadm:trial"), B("🎚 User Limits", "sadm:ulim")],
+            [B("🎁 Toggle free access", "sadm:trial"), B("🎚 User Limits", "sadm:ulim")],
             [B("🔄 Verify pending now", "sadm:sync")],
             [B("⬅️ Back", "adm:home")]]
     return "\n".join(lines), rows
@@ -922,7 +922,9 @@ async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
             now_on = await S.run(S.STORE.trial_enabled)
             await S.run(S.STORE.set_setting, "trial_enabled", not now_on)
             await S.run(S.STORE.audit, f"admin:{actor}", "trial_toggle", "trial_enabled", {"enabled": not now_on})
-            return await _edit(q, *await dash_view(f"🎁 Free trial is now {'OFF' if now_on else 'ON'}."))
+            return await _edit(q, *await dash_view(f"🎁 Free access is now {'OFF' if now_on else 'ON'}. "
+                                                   + ("New users will no longer get it automatically; existing free users keep their access."
+                                                      if now_on else "New users can now get free access.")))
         if a == "sync":
             res = await S.verify_pending()
             note = (f"🔄 Checked <b>{res['checked']}</b> pending · <b>{res['paid']}</b> newly paid · "
