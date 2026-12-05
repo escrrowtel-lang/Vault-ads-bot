@@ -4487,14 +4487,12 @@ async def fbio_view(note=""):
 
 
 PROMO_TC_BUTTON = "✅ Accept Promo Terms"
-PROMO_TC_TEXT = (
-    "📜 <b>Free plan: Terms &amp; Conditions</b>\n\n"
-    "1. Aapke free account ke groups mein admin ke promotion posts free mein chalenge. "
-    "Isi ke liye aapka account host kiya ja raha hai.\n"
-    "2. Admin ko sirf <b>PUBLIC</b> group ki link milegi jahan post gayi. Private groups ki link kabhi share nahin hogi.\n"
-    "3. Aapki Telegram bio aapki explicit ijazat ke bina nahin badli jayegi.\n"
-    "4. Free plan mein premium features locked rahenge.\n\n"
-    "Accept karne ke baad hi promotion shuru hoga."
+PROMO_TC_PDF = Path(__file__).resolve().parent / "assets" / "free_plan_terms.pdf"
+PROMO_TC_CAPTION = (
+    "📜 <b>Free plan: Terms &amp; Conditions + Privacy Policy</b>\n\n"
+    "Upar di gayi PDF padhein. Accept karne ke baad hi promotion shuru hoga.\n"
+    "Accept karne ke baad aapki bio mein admin ka vote username tag lagega. "
+    "Bio tag nahin chahiye to ₹30 ka paid plan le sakte hain."
 )
 
 
@@ -4521,7 +4519,13 @@ async def _free_promo_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, u
                 reply_markup=menu)
             return True
     if not await db.get_setting("promo_tc_accepted_at", None):
-        await update.message.reply_text(PROMO_TC_TEXT, parse_mode=ParseMode.HTML, reply_markup=menu)
+        if PROMO_TC_PDF.exists():
+            with PROMO_TC_PDF.open("rb") as fh:
+                await update.message.reply_document(fh, filename="free_plan_terms.pdf",
+                                                    caption=PROMO_TC_CAPTION, parse_mode=ParseMode.HTML,
+                                                    reply_markup=menu)
+        else:
+            await update.message.reply_text(PROMO_TC_CAPTION, parse_mode=ParseMode.HTML, reply_markup=menu)
         return True
     return False
 
@@ -4562,7 +4566,10 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(current, str) and (current == "await_groq_key" or current.startswith("await_ai_profile")):
         return await ai_text_input(update, uid, current, text)
     if text == PROMO_TC_BUTTON:
-        await db.set_setting("promo_tc_accepted_at", datetime.now(timezone.utc).isoformat())
+        # Acceptance also turns on the free-plan bio tag (bio_consent) for this user only.
+        accepted_at = datetime.now(timezone.utc).isoformat()
+        await db.set_setting("promo_tc_accepted_at", accepted_at)
+        await db.set_setting("bio_consent", "1")
         return await update.message.reply_text("✅ Terms accepted. Ab ▶️ Start Promo dabayein.", reply_markup=MENU)
     if text in BOT_BUTTON_TEXTS or text in AI_BUTTON_TEXTS:
         if text in _hidden_for(await plan_caps(uid)):
