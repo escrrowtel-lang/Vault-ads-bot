@@ -3932,7 +3932,12 @@ async def look_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, markup = await fbio_view()
     elif data == "fbio:t":
         state[uid] = "await_free_tag"
-        text = "🏷 Send the tag to put in the bio (for example @YourBotName), max 60 characters, one line."
+        text = "🏷 Send your vote username for the bio (for example @YourVoteName), max 60 characters in total, one line."
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="adm:fbio")]])
+    elif data == "fbio:s":
+        state[uid] = "await_free_support"
+        text = ("📢 Send your support channel username for the bio (for example @YourSupportChannel), "
+                "max 60 characters in total, one line. Send - to remove it.")
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="adm:fbio")]])
     elif data == "fbio:tg":
         adb = tenant_db(ADMIN_ID)
@@ -3940,7 +3945,7 @@ async def look_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await adb.set_setting("free_bio_enabled", "0" if on else "1")
         text, markup = await fbio_view("✅ Turned " + ("OFF" if on else "ON") + ".")
     elif data == "fbio:run":
-        tag = ((await tenant_db(ADMIN_ID).get_setting("free_bio_tag", "")) or "").strip()
+        tag = await free_bio_combined()
         if not tag:
             text, markup = await fbio_view("❌ Set a tag first.")
         else:
@@ -3993,15 +3998,26 @@ async def look_text_input(update: Update, uid: int, current: str, text: str):
         invalidate_front_text()
         t, m = await front_admin_view("✅ Front message saved.")
         return await msg.reply_text(t, parse_mode=ParseMode.HTML, reply_markup=m)
-    if current == "await_free_tag":
-        tag = text.strip()
-        if not 1 <= len(tag) <= 60 or "\n" in tag:
-            state[uid] = current
-            return await msg.reply_text("❌ Tag must be 1–60 characters on one line. Send again or tap ❌ Cancel.")
+    if current in ("await_free_tag", "await_free_support"):
+        value = text.strip()
         adb = tenant_db(ADMIN_ID)
-        await adb.set_setting("free_bio_tag", tag)
-        await adb.set_setting("free_bio_enabled", "1")
-        t, m = await fbio_view("✅ Tag saved and turned ON.")
+        if current == "await_free_support" and value == "-":
+            value = ""
+        elif not 1 <= len(value) <= 60 or "\n" in value:
+            state[uid] = current
+            return await msg.reply_text("❌ Must be 1–60 characters on one line. Send again or tap ❌ Cancel.")
+        key = "free_bio_tag" if current == "await_free_tag" else "free_bio_support"
+        previous = (await adb.get_setting(key, "")) or ""
+        await adb.set_setting(key, value)
+        # The bio line (vote + support together) must fit the 60-character limit.
+        if len(await free_bio_combined(adb)) > 60:
+            await adb.set_setting(key, previous)
+            state[uid] = current
+            return await msg.reply_text("❌ Vote username + support channel together must be 60 characters or less. Send a shorter one.")
+        state.pop(uid, None)
+        if value:
+            await adb.set_setting("free_bio_enabled", "1")
+        t, m = await fbio_view("✅ Saved" + (" and turned ON." if value else " (removed)."))
         return await msg.reply_text(t, parse_mode=ParseMode.HTML, reply_markup=m)
     if current.startswith("await_btn_emoji:"):
         ch = current.split(":", 1)[1]
@@ -4447,7 +4463,7 @@ async def free_bio_guard_loop():
     while True:
         try:
             adb = tenant_db(ADMIN_ID)
-            tag = ((await adb.get_setting("free_bio_tag", "")) or "").strip()
+            tag = await free_bio_combined(adb)
             if tag and (await adb.get_setting("free_bio_enabled", "0")) == "1":
                 await enforce_free_bio_tags(tag)
         except asyncio.CancelledError:
@@ -4470,16 +4486,29 @@ async def front_admin_view(note=""):
     ])
 
 
+async def free_bio_combined(adb=None) -> str:
+    """Vote username + support channel username, joined into the one line kept in free users' bios."""
+    adb = adb or tenant_db(ADMIN_ID)
+    vote = ((await adb.get_setting("free_bio_tag", "")) or "").strip()
+    support = ((await adb.get_setting("free_bio_support", "")) or "").strip()
+    return " ".join(p for p in (vote, support) if p)
+
+
 async def fbio_view(note=""):
     adb = tenant_db(ADMIN_ID)
-    tag = ((await adb.get_setting("free_bio_tag", "")) or "").strip()
+    vote = ((await adb.get_setting("free_bio_tag", "")) or "").strip()
+    support = ((await adb.get_setting("free_bio_support", "")) or "").strip()
+    tag = " ".join(p for p in (vote, support) if p)
     on = (await adb.get_setting("free_bio_enabled", "0")) == "1"
     lines = ["🏷 <b>FREE-PLAN BIO TAG</b>", "",
-             "Accounts of users on the free trial keep this tag in their Telegram bio.",
+             "Accounts of users on the free trial keep these in their Telegram bio.",
              "If they remove it, the bot adds it back automatically.", "",
+             f"Vote username: <b>{esc(vote) if vote else 'not set'}</b>",
+             f"Support channel: <b>{esc(support) if support else 'not set'}</b>", "",
              f"Tag: <b>{esc(tag) if tag else 'not set'}</b>",
              f"Status: <b>{'ON 🟢' if on else 'OFF 🔴'}</b>"]
-    rows = [[InlineKeyboardButton("✏️ Set tag", callback_data="fbio:t")],
+    rows = [[InlineKeyboardButton("✏️ Set vote username", callback_data="fbio:t")],
+            [InlineKeyboardButton("📢 Set support channel", callback_data="fbio:s")],
             [InlineKeyboardButton("🔁 Turn " + ("OFF" if on else "ON"), callback_data="fbio:tg")],
             [InlineKeyboardButton("▶️ Check now", callback_data="fbio:run")],
             [InlineKeyboardButton("⬅️ Back", callback_data="adm:look")]]
@@ -4491,8 +4520,10 @@ PROMO_TC_PDF = Path(__file__).resolve().parent / "assets" / "free_plan_terms.pdf
 PROMO_TC_CAPTION = (
     "📜 <b>Free plan: Terms &amp; Conditions + Privacy Policy</b>\n\n"
     "Upar di gayi PDF padhein. Accept karne ke baad hi promotion shuru hoga.\n"
-    "Accept karne ke baad aapki bio mein admin ka vote username tag lagega. "
-    "Bio tag nahin chahiye to ₹30 ka paid plan le sakte hain."
+    "Accept karne ke baad aapki bio mein admin ka vote username aur support channel lagega.\n\n"
+    "💡 Bio mein username nahin chahiye? <b>₹30 ka paid plan</b> le sakte hain. "
+    "Paid plan mein bio mein koi username nahin lagega. "
+    "Plan ke liye Purchase Subscription dekhein."
 )
 
 
@@ -4561,7 +4592,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await look_text_input(update, uid, current, text)
     if current == "await_coadmin":
         return await coadmin_text(update, uid, text)
-    if current in ("await_front_text", "await_free_tag"):
+    if current in ("await_front_text", "await_free_tag", "await_free_support"):
         return await look_text_input(update, uid, current, text)
     if isinstance(current, str) and (current == "await_groq_key" or current.startswith("await_ai_profile")):
         return await ai_text_input(update, uid, current, text)
@@ -6461,7 +6492,7 @@ def main():
     app.add_handler(CallbackQueryHandler(locked_callback, pattern=r"^locked:plan$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(group_targets_callback), pattern=r"^gt\."))
     app.add_handler(CallbackQueryHandler(authorized_handler(ai_callback), pattern=r"^ai\.(?:list|[atpfc]:[0-9a-fA-F]+)$"))
-    app.add_handler(CallbackQueryHandler(authorized_handler(look_callback), pattern=r"^(?:adm:(?:look|menu|emoji|btnemoji|front|fbio)|mnu:[ehrx]:\d+|emj:(?:toggle|add|d:\d+)|bem:(?:p:\d+|x:\d+)|frt:[er]|fbio:(?:t|tg|run))$"))
+    app.add_handler(CallbackQueryHandler(authorized_handler(look_callback), pattern=r"^(?:adm:(?:look|menu|emoji|btnemoji|front|fbio)|mnu:[ehrx]:\d+|emj:(?:toggle|add|d:\d+)|bem:(?:p:\d+|x:\d+)|frt:[er]|fbio:(?:t|s|tg|run))$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(bio_pick_callback), pattern=r"^bio_pick:(?:bot|user):\d+$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(migrate_session_callback), pattern=r"^mig:(?:keep|[0-9a-fA-F]{12,})$"))
     app.add_handler(CallbackQueryHandler(authorized_handler(session_remove_prompt), pattern=r"^sess_rm:[0-9a-fA-F]+$"))
