@@ -506,6 +506,9 @@ STARTER_GRID = {
 }
 STARTER_PLANS = [(f"{duration_label(d)} · {n} Accounts", price, d, n)
                  for d, tiers in STARTER_GRID.items() for n, price in tiers]
+NO_BIO_PLAN_NAME = "Free Plan · No Bio Tag"
+NO_BIO_PLAN_PRICE_RUPEES = 30
+NO_BIO_PLAN_DAYS = 30
 
 
 async def seed_starter_plans() -> tuple[int, int]:
@@ -519,6 +522,12 @@ async def seed_starter_plans() -> tuple[int, int]:
         plan = await S.run(S.STORE.create_plan, name, rupees * 100, days)
         await S.run(S.STORE.update_plan, plan["plan_id"], max_accounts=accounts, max_groups=10,
                     bot_feature=True, ai_feature=True)
+        made += 1
+    # Free-features plan without the bio tag: same limits as the free trial, paid once for 30 days.
+    if not any(p.get("no_bio_tag") for p in await S.run(S.STORE.list_plans)):
+        plan = await S.run(S.STORE.create_plan, NO_BIO_PLAN_NAME, NO_BIO_PLAN_PRICE_RUPEES * 100, NO_BIO_PLAN_DAYS)
+        await S.run(S.STORE.update_plan, plan["plan_id"], max_accounts=1, max_groups=5,
+                    bot_feature=False, ai_feature=False, no_bio_tag=True)
         made += 1
     return made, skipped
 
