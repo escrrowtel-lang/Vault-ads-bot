@@ -431,6 +431,9 @@ class Store:
             return self.subs.find_one({"_id": sid}), False
         return self.subs.find_one({"_id": sid}), True
 
+    def set_sub_plan(self, uid, plan_id, plan_name):
+        self.subs.update_one({"_id": self.sid(uid)}, {"$set": {"plan_id": str(plan_id), "plan_name": plan_name}})
+
     def due_for_expiry(self, limit=100):
         now = now_utc()
         return list(self.subs.find({"owner_id": self.owner_id, "$or": [
@@ -1037,6 +1040,25 @@ async def admin_extend(uid: int, days: int, actor: int):
     await run(STORE.audit, f"admin:{actor}", "manual_extend", uid, {"days": days, "expires_at": sub["expires_at"].isoformat()})
     await log_event(f"🛠 Admin extended · user <code>{uid}</code> · {days} day(s)")
     await _notify(uid, f"✅ Your subscription was extended by {days} day(s). Active until <b>{fmt_dt(sub['expires_at'])}</b>.")
+    return sub
+
+
+async def admin_grant_plan(uid: int, plan_id: str, actor: int):
+    """Admin unlocks a stored plan for a user (no payment). Lasts the plan's duration, then access ends."""
+    plan = await run(STORE.get_plan, plan_id)
+    if not plan:
+        raise RuntimeError("Plan not found.")
+    days = int(plan["duration_days"])
+    async with user_lock(uid):
+        ref = "manual_plan_" + uuid.uuid4().hex[:12]
+        sub, _ = await run(STORE.apply_subscription, uid, plan["plan_id"], plan["name"], days, ref, False, manual=True)
+        await run(STORE.set_sub_plan, uid, plan["plan_id"], plan["name"])
+        CAP_VERSION["v"] += 1
+        await HOOKS["grant"](uid)
+    await run(STORE.audit, f"admin:{actor}", "manual_grant_plan", uid, {"plan": plan["plan_id"], "days": days})
+    await log_event(f"🎁 Admin granted plan · user <code>{uid}</code> · {_h(plan['name'])} · {days} day(s)")
+    await _notify(uid, f"🎁 You have been given the <b>{_h(plan['name'])}</b> plan for {days} day(s). "
+                       f"Active until <b>{fmt_dt(sub['expires_at'])}</b>.")
     return sub
 
 

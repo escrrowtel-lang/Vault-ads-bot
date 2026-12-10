@@ -405,7 +405,7 @@ SADM_SECTION = {
     "pl": "subs", "plans": "subs", "pnew": "subs", "pt": "subs", "pf": "subs", "pe": "subs",
     "seed": "subs", "pay": "subs", "pd": "subs", "pr": "subs", "subs": "subs", "sv": "subs",
     "svy": "subs", "sx": "subs", "exp": "subs", "sweep": "subs", "sync": "subs", "trial": "subs",
-    "extend": "subs", "audit": "subs",
+    "extend": "subs", "audit": "subs", "gp": "subs", "gpy": "subs",
     "bc": "bc", "bcgo": "bc", "sup": "bc", "supt": "bc", "supu": "bc", "supclr": "bc",
 }
 # Text-input steps (the act stored in the flow state).
@@ -639,7 +639,7 @@ async def user_admin_view(uid, note=""):
                          f"{S.fmt_dt(p['created_at'])[:11]}")
     if note:
         lines = [note, ""] + lines
-    rows = [[B("➕ Extend / Grant Days", f"sadm:sx:{uid}")]]
+    rows = [[B("🎁 Grant Plan", f"sadm:gp:{uid}")], [B("➕ Extend / Grant Days", f"sadm:sx:{uid}")]]
     if _sub_is_active(sub):
         rows.append([B("🚫 Revoke Subscription", f"sadm:sv:{uid}")])
     rows.append([B("⬅️ Back", "sadm:home")])
@@ -904,6 +904,23 @@ async def sadm_callback(update, ctx: ContextTypes.DEFAULT_TYPE):
             return await _edit(q, *_prompt(ctx, "extend", f"➕ <b>EXTEND / GRANT</b> for <code>{int(parts[2])}</code>\n\n"
                                            "Send number of days to add. Access is removed automatically when the period ends.",
                                            uid=int(parts[2])))
+        if a == "gp":
+            uid = int(parts[2])
+            plans = [p for p in await S.run(S.STORE.list_plans, True)]
+            if not plans:
+                return await _edit(q, *await user_admin_view(uid, "⚠️ No enabled plans. Create or enable a plan first."))
+            rows = [[B(f"🎁 {p['name']} · {p['duration_days']}d", f"sadm:gpy:{uid}:{p['plan_id']}")] for p in plans]
+            rows.append([B("⬅️ Back", f"sadm:su:{uid}")])
+            return await _edit(q, f"🎁 <b>GRANT PLAN</b> to <code>{uid}</code>\n\nNo payment. The plan's features unlock "
+                                  "now and end when its duration finishes.", rows)
+        if a == "gpy":
+            uid, pid = int(parts[2]), parts[3]
+            try:
+                await S.admin_grant_plan(uid, pid, actor)
+                note = "🎁 Plan granted."
+            except Exception as e:
+                note = f"⚠️ Grant failed: {h(e)}"
+            return await _edit(q, *await user_admin_view(uid, note))
         if a == "sv":
             uid = int(parts[2])
             return await _edit(q, f"🚫 Revoke subscription of <code>{uid}</code>?\n\nTheir bot access is removed immediately.",
